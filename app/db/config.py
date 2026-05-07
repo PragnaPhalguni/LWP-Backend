@@ -18,6 +18,10 @@ class Settings(BaseSettings):
 
     #promptmatrix
     PMS_API_KEY: str
+    PMS_API_KEY_SPEECH: str
+
+    # deepgram
+    DEEPGRAM_API_KEY:str
 
     @property
     def DATABASE_URL(self):

@@ -1,6 +1,7 @@
-from sqlalchemy.future import select
-from app.lwp_interactive.models import TopicXML
 import xml.etree.ElementTree as ET
+from sqlalchemy import select
+from sqlalchemy.orm import joinedload
+from app.lwp_interactive.models import TopicXML, ScreenData, Activity
 
 
 async def save_step_to_xml(
@@ -8,204 +9,96 @@ async def save_step_to_xml(
     topic_id,
     step_number,
     mode,
-    image_url,
-    question,
-    explanation,
+    image_url=None,
+    audio_url=None,
+    speak_line=None,
+    question="",
+    explanation="",
     options=None,
     answer=None
 ):
-
     # -------------------------
-    # GET EXISTING XML
+    # FETCH ALL SCREEN DATA FOR TOPIC
     # -------------------------
-
-    result = await db.execute(
-        select(TopicXML).where(
-            TopicXML.topic_id == topic_id
-        )
+    screens_result = await db.execute(
+        select(ScreenData)
+        .join(Activity, ScreenData.builder_id == Activity.id)
+        .where(Activity.topic_id == topic_id)
+        .options(joinedload(ScreenData.activity))
+        .order_by(ScreenData.step_number)
     )
-
-    topic_xml = result.scalar_one_or_none()
-
-    # -------------------------
-    # LOAD OR CREATE ROOT
-    # -------------------------
-
-    if topic_xml and topic_xml.xml_content:
-
-        root = ET.fromstring(
-            topic_xml.xml_content
-        )
-
-    else:
-
-        root = ET.Element("topic")
+    screens = screens_result.scalars().all()
 
     # -------------------------
-    # CHECK IF STEP EXISTS
+    # BUILD XML FROM SCRATCH
     # -------------------------
+    root = ET.Element("topic")
 
-    existing_step = root.find(
-        f"./step[@number='{step_number}']"
-    )
+    for screen in screens:
+        snum = screen.step_number
+        smode = screen.activity.type if screen.activity else mode
 
-    if existing_step is not None:
+        step_el = ET.SubElement(root, "step", number=str(snum), mode=smode)
 
-        print(f"♻️ Replacing Step {step_number}")
+        # Navigation
+        navigation_el = ET.SubElement(step_el, "navigation")
+        prev_el = ET.SubElement(navigation_el, "prev_step")
+        prev_el.text = str(snum - 1) if snum > 1 else ""
+        next_el = ET.SubElement(navigation_el, "next_step")
+        next_el.text = str(snum + 1)
 
-        root.remove(existing_step)
+        # Image
+        image_el = ET.SubElement(step_el, "image")
+        image_el.text = screen.image_url or ""
 
-    else:
+        # Audio
+        audio_el = ET.SubElement(step_el, "audio")
+        audio_el.text = screen.audio_url or ""
 
-        print(f"➕ Appending Step {step_number}")
+        # Speak line
+        speak_el = ET.SubElement(step_el, "speak_line")
+        speak_el.text = screen.speak_line or ""
 
-    # -------------------------
-    # CREATE NEW STEP
-    # -------------------------
+        # Question
+        question_el = ET.SubElement(step_el, "question")
+        question_el.text = screen.question or ""
 
-    step_el = ET.SubElement(
-        root,
-        "step",
-        number=str(step_number),
-        mode=mode
-    )
+        # Options (only for options mode)
+        if smode == "options" and screen.options:
+            options_el = ET.SubElement(step_el, "options")
+            for key, value in screen.options.items():
+                opt_el = ET.SubElement(options_el, "option", id=key)
+                opt_el.text = value
 
-    # -------------------------
-    # NAVIGATION
-    # -------------------------
+        # Answer
+        if smode == "options" and screen.answer:
+            answer_el = ET.SubElement(step_el, "answer")
+            answer_el.text = screen.answer or ""
 
-    navigation_el = ET.SubElement(
-        step_el,
-        "navigation"
-    )
-
-    prev_el = ET.SubElement(
-        navigation_el,
-        "prev_step"
-    )
-
-    if step_number > 1:
-        prev_el.text = str(step_number - 1)
-    else:
-        prev_el.text = ""
-
-    next_el = ET.SubElement(
-        navigation_el,
-        "next_step"
-    )
-
-    next_el.text = str(step_number + 1)
-
-    # -------------------------
-    # IMAGE
-    # -------------------------
-
-    image_el = ET.SubElement(
-        step_el,
-        "image"
-    )
-
-    image_el.text = image_url or ""
-
-    # -------------------------
-    # QUESTION
-    # -------------------------
-
-    question_el = ET.SubElement(
-        step_el,
-        "question"
-    )
-
-    question_el.text = question or ""
-
-    # -------------------------
-    # OPTIONS MODE
-    # -------------------------
-
-    if mode == "options" and options:
-
-        options_el = ET.SubElement(
-            step_el,
-            "options"
-        )
-
-        for key, value in options.items():
-
-            opt_el = ET.SubElement(
-                options_el,
-                "option",
-                id=key
-            )
-
-            opt_el.text = value
-
-    # -------------------------
-    # ANSWER
-    # -------------------------
-
-    if mode == "options" and answer:
-
-        answer_el = ET.SubElement(
-            step_el,
-            "answer"
-        )
-
-        answer_el.text = answer
-
-    # -------------------------
-    # EXPLANATION
-    # -------------------------
-
-    explanation_el = ET.SubElement(
-        step_el,
-        "explanation"
-    )
-
-    explanation_el.text = explanation or ""
-
-    # -------------------------
-    # SORT STEPS
-    # -------------------------
-
-    steps = root.findall("step")
-
-    steps_sorted = sorted(
-        steps,
-        key=lambda x: int(
-            x.attrib["number"]
-        )
-    )
-
-    for s in steps:
-        root.remove(s)
-
-    for s in steps_sorted:
-        root.append(s)
+        # Explanation
+        explanation_el = ET.SubElement(step_el, "explanation")
+        explanation_el.text = screen.explanation or ""
 
     # -------------------------
     # CONVERT TO STRING
     # -------------------------
-
-    updated_xml = ET.tostring(
-        root,
-        encoding="unicode"
-    )
+    updated_xml = ET.tostring(root, encoding="unicode")
 
     # -------------------------
     # SAVE TO DB
     # -------------------------
+    result = await db.execute(
+        select(TopicXML).where(TopicXML.topic_id == topic_id)
+    )
+    topic_xml = result.scalar_one_or_none()
 
     if not topic_xml:
-
         topic_xml = TopicXML(
             topic_id=topic_id,
             xml_content=updated_xml
         )
-
         db.add(topic_xml)
-
     else:
-
         topic_xml.xml_content = updated_xml
 
     await db.commit()

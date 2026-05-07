@@ -28,6 +28,9 @@ from pathlib import Path
 from app.lwp_interactive.crud import (
     topic_crud, context_crud, step_crud, activity_crud, screen_data_crud
 )
+from app.lwp_interactive.audio_service import generate_audio_pipeline
+from app.lwp_interactive.cloudinary_service import get_audio_url
+
 def delete_local_svg(svg_path: str):
     try:
         path = Path(svg_path)
@@ -456,52 +459,38 @@ async def delete_step(
     }
 
 # ─── ACTIVITIES ───────────────────────────────────────────────────────────────
-
 @router.post("/activity/generate-visual/{topic_id}/{step_number}/{mode}")
 async def generate_step_visual_by_number(
     topic_id: UUID,
     step_number: int,
-     mode: str, 
+    mode: str,
     db: AsyncSession = Depends(get_db)
 ):
+    # ---------- Topic ----------
     topic_result = await db.execute(
         select(Topic).where(Topic.id == topic_id)
     )
-
     topic = topic_result.scalar_one_or_none()
 
     if not topic:
-        raise HTTPException(
-            status_code=404,
-            detail="Topic not found"
-        )
+        raise HTTPException(status_code=404, detail="Topic not found")
 
+    # ---------- Context ----------
     context_result = await db.execute(
-        select(Context).where(
-            Context.topic_id == topic_id
-        )
+        select(Context).where(Context.topic_id == topic_id)
     )
-
     contexts = context_result.scalars().all()
 
-    context_text = " ".join(
-        ctx.generated_context or ""
-        for ctx in contexts
-    )
+    context_text = " ".join(ctx.generated_context or "" for ctx in contexts)
+    context_images = [ctx.image_key for ctx in contexts if ctx.image_key]
 
-    context_images = [
-        ctx.image_key
-        for ctx in contexts
-        if ctx.image_key
-    ]
-
+    # ---------- Current Step ----------
     step_result = await db.execute(
         select(Step).where(
             Step.topic_id == topic_id,
             Step.step_count == step_number
         )
     )
-
     current_step = step_result.scalar_one_or_none()
 
     if not current_step:
@@ -510,6 +499,7 @@ async def generate_step_visual_by_number(
             detail=f"Step {step_number} not found"
         )
 
+    # ---------- Previous Steps ----------
     prev_steps_result = await db.execute(
         select(Step)
         .where(
@@ -518,54 +508,35 @@ async def generate_step_visual_by_number(
         )
         .order_by(Step.step_count)
     )
-
     prev_steps = prev_steps_result.scalars().all()
 
+    # ---------- Existing Screens ----------
     screen_result = await db.execute(
         select(ScreenData)
-        .join(
-            Activity,
-            ScreenData.builder_id == Activity.id
-        )
-        .where(
-            Activity.topic_id == topic_id
-        )
+        .join(Activity, ScreenData.builder_id == Activity.id)
+        .where(Activity.topic_id == topic_id)
     )
-
     screens = screen_result.scalars().all()
 
-    screen_map = {}
-
-    for s in screens:
-
-        if s.image_url:
-
-            screen_map[s.step_number] = s.image_url
-
-            print(
-                f"Loaded image → Step {s.step_number}"
-            )
+    screen_map = {
+        s.step_number: s.image_url
+        for s in screens if s.image_url
+    }
 
     previous_steps_with_images = []
 
-    for ps in prev_steps:
-
+    for ps in prev_steps: 
         svg_path = screen_map.get(ps.step_count)
 
-        if svg_path:
-
-            print(
-                f"✅ Found image for step {ps.step_count}"
-            )
-
-        else:
+        if not svg_path:
             previous_steps_with_images.append({
-            "step_number": ps.step_count,
-            "step_heading": ps.step_heading or "",
-            "step_text": ps.step_data or "",
-            "svg_path": svg_path
-        })
+                "step_number": ps.step_count,
+                "step_heading": ps.step_heading or "",
+                "step_text": ps.step_data or "",
+                "svg_path": svg_path
+            })
 
+    # ---------- Prepare Data ----------
     topic_data = {
         "topic_name": topic.topic_name,
         "subject_name": topic.subject_name,
@@ -579,6 +550,7 @@ async def generate_step_visual_by_number(
         "step_text": current_step.step_data or ""
     }
 
+    # ---------- Generate Visual ----------
     visual = await generate_step_visual(
         topic_data=topic_data,
         step=current_step_data,
@@ -596,66 +568,62 @@ async def generate_step_visual_by_number(
     question_data = visual.get("question", {})
     options_data = question_data.get("options", {})
 
+    # ---------- Upload Image ----------
+    cloudinary_url = None
     svg_path = visual.get("svg_path")
 
     if svg_path and Path(svg_path).exists():
-
         cloudinary_url = upload_generated_image_to_cloudinary(
             file_path=svg_path,
             public_id=f"topic_{topic_id}_step_{step_number}"
         )
-
         delete_local_svg(svg_path)
 
-    activity_result = await db.execute(
-        select(Activity)
-        .where(Activity.topic_id == topic_id)
-        .order_by(Activity.id.desc())
+    # ---------- Generate Audio ----------
+    audio_data = await generate_audio_pipeline(
+        step_heading=current_step.step_heading or "",
+        step_text=current_step.step_data or "",
+        explanation=question_data.get("explanation", ""),
+        topic_id=str(topic_id),
+        step_number=step_number
     )
 
-    activity = activity_result.scalars().first()
-    # Validate mode
+
+    # ---------- Validate Mode ----------
     if mode not in ["options", "interactive"]:
         raise HTTPException(
             status_code=400,
             detail="Mode must be 'options' or 'interactive'"
         )
 
-    # Get activity by topic + mode
+    # ---------- Activity ----------
     activity_result = await db.execute(
         select(Activity).where(
             Activity.topic_id == topic_id,
             Activity.type == mode
         )
     )
-
     activity = activity_result.scalars().first()
 
-    # Create if not exists
     if not activity:
-        activity = Activity(
-            topic_id=topic_id,
-            type=mode
-        )
-
+        activity = Activity(topic_id=topic_id, type=mode)
         db.add(activity)
         await db.flush()
 
+    # ---------- Remove Existing Screen ----------
     existing_screen_result = await db.execute(
         select(ScreenData).where(
             ScreenData.builder_id == activity.id,
             ScreenData.step_number == step_number
         )
     )
-
     existing_screen = existing_screen_result.scalar_one_or_none()
 
     if existing_screen:
-
         await db.delete(existing_screen)
-
         await db.flush()
 
+    # ---------- Save Screen ----------
     screen = ScreenData(
         builder_id=activity.id,
         step_number=step_number,
@@ -668,36 +636,43 @@ async def generate_step_visual_by_number(
         },
         answer=question_data.get("correct_answer", ""),
         explanation=question_data.get("explanation", ""),
-        image_url=cloudinary_url
+        image_url=cloudinary_url,
+        audio_url=audio_data["audio_key"],        # stored public_id
+        speak_line=audio_data["speak_line"]
     )
 
     db.add(screen)
-
     await db.commit()
+
+    # ---------- Save XML ----------
     await save_step_to_xml(
-    db=db,
-    topic_id=topic_id,
-    step_number=step_number,
-    mode=mode,
-    image_url=cloudinary_url,
-    question=question_data.get("question",""),
-    explanation=question_data.get("explanation",""),
-    options={
-        "A": options_data.get("A",""),
-        "B": options_data.get("B",""),
-        "C": options_data.get("C",""),
-        "D": options_data.get("D","")
-    },
-    answer=question_data.get("correct_answer","") 
+        db=db,
+        topic_id=topic_id,
+        step_number=step_number,
+        mode=mode,
+        image_url=cloudinary_url,
+        audio_url=audio_data["audio_url"],   # added
+        speak_line=audio_data["speak_line"],
+        question=question_data.get("question", ""),
+        explanation=question_data.get("explanation", ""),
+        options={
+            "A": options_data.get("A", ""),
+            "B": options_data.get("B", ""),
+            "C": options_data.get("C", ""),
+            "D": options_data.get("D", "")
+        },
+        answer=question_data.get("correct_answer", "")
+    )
 
-)
-
+    # ---------- Response ----------
     return {
         "topic_id": str(topic_id),
         "topic_name": topic.topic_name,
         "activity_id": str(activity.id),
         "step_number": step_number,
         "image_url": cloudinary_url,
+        "audio_url": audio_data["audio_url"],
+        "speak_line": audio_data["speak_line"],
         "question": {
             "question": question_data.get("question", ""),
             "options": {
@@ -711,65 +686,79 @@ async def generate_step_visual_by_number(
         }
     }
 
-@router.get("/activity/get-visuals/{topic_id}/{step_number}")
+@router.get("/activity/get-visual/{topic_id}/{step_number}")
 async def get_step_visual(
     topic_id: UUID,
     step_number: int,
     db: AsyncSession = Depends(get_db)
 ):
-    result = await db.execute(
+    # ---------- Topic ----------
+    topic_result = await db.execute(
         select(Topic).where(Topic.id == topic_id)
     )
-
-    topic = result.scalar_one_or_none()
+    topic = topic_result.scalar_one_or_none()
 
     if not topic:
-        raise HTTPException(404, "Topic not found")
+        raise HTTPException(status_code=404, detail="Topic not found")
 
-    # OPTIONS activity only
+    # ---------- Activity (options mode) ----------
     activity_result = await db.execute(
         select(Activity).where(
             Activity.topic_id == topic_id,
-            Activity.type == "options"
+            Activity.type == "options"   # important
         )
     )
-
     activity = activity_result.scalars().first()
 
     if not activity:
         raise HTTPException(
-            404,
-            "No 'options' activity found"
+            status_code=404,
+            detail="No 'options' activity found for this topic"
         )
 
+    # ---------- Screen ----------
     screen_result = await db.execute(
         select(ScreenData).where(
             ScreenData.builder_id == activity.id,
             ScreenData.step_number == step_number
         )
     )
-
     screen = screen_result.scalar_one_or_none()
 
     if not screen:
         raise HTTPException(
-            404,
-            f"No visual found for step {step_number}"
+            status_code=404,
+            detail=f"Visual for step {step_number} not found"
         )
 
+    # ---------- Resolve Audio URL ----------
+    audio_url = ""
+    if screen.audio_url:
+        audio_url = get_audio_url(screen.audio_url)  # if public_id
+        # OR directly:
+        # audio_url = screen.audio_url
+
+    # ---------- Response ----------
     return {
         "topic_id": str(topic_id),
         "topic_name": topic.topic_name,
-        "mode": "options",
+        "activity_id": str(activity.id),
         "step_number": step_number,
-        "image_url": screen.image_url,
+
+        "image_url": screen.image_url or "",
+        "audio_url": audio_url,                     # NEW
+        "speak_line": screen.speak_line or "",    # NEW
+
         "question": {
-            "question": screen.question,
-            "options": screen.options,
-            "correct_answer": screen.answer,
-            "explanation": screen.explanation
+            "question": screen.question or "",
+            "options": screen.options or {
+                "A": "", "B": "", "C": "", "D": ""
+            },
+            "correct_answer": screen.answer or "",
+            "explanation": screen.explanation or ""
         }
     }
+
 @router.post("/activity/generate-interactive-visual/{topic_id}/{step_number}/{mode}")
 async def generate_step_interactive_visual_by_number(
     topic_id: UUID,
@@ -777,6 +766,7 @@ async def generate_step_interactive_visual_by_number(
     mode: str,
     db: AsyncSession = Depends(get_db)
 ):
+    # ---------- Topic ----------
     topic_result = await db.execute(
         select(Topic).where(Topic.id == topic_id)
     )
@@ -784,12 +774,14 @@ async def generate_step_interactive_visual_by_number(
     if not topic:
         raise HTTPException(status_code=404, detail="Topic not found")
 
+    # ---------- Context ----------
     context_result = await db.execute(
         select(Context).where(Context.topic_id == topic_id)
     )
     contexts = context_result.scalars().all()
     context_text = " ".join(ctx.generated_context or "" for ctx in contexts)
 
+    # ---------- Current Step ----------
     step_result = await db.execute(
         select(Step).where(
             Step.topic_id == topic_id,
@@ -800,6 +792,7 @@ async def generate_step_interactive_visual_by_number(
     if not current_step:
         raise HTTPException(status_code=404, detail=f"Step {step_number} not found")
 
+    # ---------- Previous Steps ----------
     prev_steps_result = await db.execute(
         select(Step)
         .where(
@@ -819,6 +812,7 @@ async def generate_step_interactive_visual_by_number(
         for ps in prev_steps
     ]
 
+    # ---------- Prepare Data ----------
     topic_data = {
         "topic_name": topic.topic_name,
         "subject_name": topic.subject_name,
@@ -832,37 +826,54 @@ async def generate_step_interactive_visual_by_number(
         "step_text": current_step.step_data or ""
     }
 
+    # ---------- Generate Interactive Visual ----------
     visual = await generate_interactive_step_visual(
         topic_data=topic_data,
         step=current_step_data,
         previous_steps=previous_steps_data,
         context_text=context_text
     )
+
     html_code = visual.get("html", "")
     css_code = visual.get("css", "")
     js_code = visual.get("js", "")
     question_data = visual.get("question", {})
     options_data = question_data.get("options", {})
 
+    # ---------- Upload Interactive HTML ----------
     image_url = None
     html_path = visual.get("html_path", "")
+
     if html_path and Path(html_path).exists():
         public_id = f"topic_{topic_id}_step_{step_number}"
         image_url = upload_interactive_image_to_cloudinary(html_path, public_id)
         Path(html_path).unlink(missing_ok=True)
-    
 
+    # ---------- AUDIO PIPELINE (NEW) ----------
+        audio_data = await generate_audio_pipeline(
+            step_heading=current_step.step_heading or "",
+            step_text=current_step.step_data or "",
+            explanation=question_data.get("explanation", ""),
+            topic_id=str(topic_id),
+            step_number=step_number
+        )
+
+
+    # ---------- Validate Mode ----------
+    if mode not in ["options", "interactive"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Mode must be 'options' or 'interactive'"
+        )
+
+    # ---------- Activity ----------
     activity_result = await db.execute(
         select(Activity)
         .where(Activity.topic_id == topic_id)
         .order_by(Activity.id.desc())
     )
     activity = activity_result.scalars().first()
-    if mode not in ["options", "interactive"]:
-        raise HTTPException(
-            status_code=400,
-            detail="Mode must be 'options' or 'interactive'"
-        )
+
     if not activity:
         activity = Activity(topic_id=topic_id, type=mode)
         db.add(activity)
@@ -870,6 +881,7 @@ async def generate_step_interactive_visual_by_number(
     else:
         activity.type = mode
 
+    # ---------- Remove Existing Screen ----------
     existing_screen_result = await db.execute(
         select(ScreenData).where(
             ScreenData.builder_id == activity.id,
@@ -877,10 +889,12 @@ async def generate_step_interactive_visual_by_number(
         )
     )
     existing_screen = existing_screen_result.scalar_one_or_none()
+
     if existing_screen:
         await db.delete(existing_screen)
         await db.flush()
 
+    # ---------- Save Screen ----------
     screen = ScreenData(
         builder_id=activity.id,
         step_number=step_number,
@@ -893,21 +907,29 @@ async def generate_step_interactive_visual_by_number(
         },
         answer=question_data.get("correct_answer", ""),
         explanation=question_data.get("explanation", ""),
-        image_url=image_url
+        image_url=image_url,
+        audio_url=audio_data["audio_key"],        # NEW
+        speak_line=audio_data["speak_line"]     # NEW
     )
+
     db.add(screen)
     await db.commit()
-    await save_step_to_xml(
-    db=db,
-    topic_id=topic_id,
-    step_number=step_number,
-    mode=mode,
-    image_url=image_url,
-    question=question_data.get("question",""),
-    explanation=question_data.get("explanation",""), 
-    options=None
-)
 
+    # ---------- Save XML ----------
+    await save_step_to_xml(
+        db=db,
+        topic_id=topic_id,
+        step_number=step_number,
+        mode=mode,
+        image_url=image_url,
+        audio_url=audio_data["audio_url"],       # NEW
+        speak_line=audio_data["speak_line"],   # NEW
+        question=question_data.get("question", ""),
+        explanation=question_data.get("explanation", ""),
+        options=None
+    )
+
+    # ---------- Response ----------
     return {
         "topic_id": str(topic_id),
         "topic_name": topic.topic_name,
@@ -917,31 +939,36 @@ async def generate_step_interactive_visual_by_number(
         "css": css_code,
         "js": js_code,
         "image_url": image_url,
+
+        "audio_url": audio_data["audio_url"],      # NEW
+        "speak_line": audio_data["speak_line"],  # NEW
+
         "question": {
             "question": question_data.get("question", ""),
             "correct_answer": question_data.get("correct_answer", ""),
             "explanation": question_data.get("explanation", "")
         }
     }
-
 @router.get("/activity/get-interactive-visual/{topic_id}/{step_number}")
 async def get_step_interactive_visual(
     topic_id: UUID,
     step_number: int,
     db: AsyncSession = Depends(get_db)
 ):
+    # ---------- Topic ----------
     topic_result = await db.execute(
         select(Topic).where(Topic.id == topic_id)
     )
     topic = topic_result.scalar_one_or_none()
+
     if not topic:
         raise HTTPException(status_code=404, detail="Topic not found")
 
-    # Fix 1: Remove the stray ScreenData filter — just find the interactive activity
+    # ---------- Activity ----------
     activity_result = await db.execute(
         select(Activity).where(
             Activity.topic_id == topic_id,
-            Activity.type == "interactive",  # was "options" in the log — check your DB
+            Activity.type == "interactive"
         )
     )
     activity = activity_result.scalars().first()
@@ -952,27 +979,47 @@ async def get_step_interactive_visual(
             detail="No 'interactive' mode activity found for this topic"
         )
 
-    # Fix 2: Add step_number filter here so scalar_one_or_none() doesn't blow up
+    # ---------- Screen ----------
     screen_result = await db.execute(
         select(ScreenData).where(
             ScreenData.builder_id == activity.id,
-            ScreenData.step_number == step_number,  # <-- this was missing
+            ScreenData.step_number == step_number
         )
     )
     screen = screen_result.scalar_one_or_none()
-    if not screen:
-        raise HTTPException(status_code=404, detail=f"Visual for step {step_number} not found")
 
+    if not screen:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Visual for step {step_number} not found"
+        )
+
+    # ---------- Resolve Audio URL ----------
+    audio_url = ""
+
+    if screen.audio_url:
+        # If you stored public_id → generate URL
+        audio_url = get_audio_url(screen.audio_url)
+
+        # OR if you stored full URL already:
+        # audio_url = screen.audio_url
+
+    # ---------- Response ----------
     return {
         "topic_id": str(topic_id),
         "topic_name": topic.topic_name,
         "activity_id": str(activity.id),
         "step_number": step_number,
-        
+
         "image_url": screen.image_url or "",
+        "audio_url": audio_url,                     # NEW
+        "speak_line": screen.speak_line or "",    # NEW
+
         "question": {
             "question": screen.question or "",
-            "options": screen.options or {"A": "", "B": "", "C": "", "D": ""},
+            "options": screen.options or {
+                "A": "", "B": "", "C": "", "D": ""
+            },
             "correct_answer": screen.answer or "",
             "explanation": screen.explanation or ""
         }
