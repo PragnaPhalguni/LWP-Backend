@@ -45,3 +45,22 @@ def upload_interactive_image_to_cloudinary(file_path, public_id):
     )
 
     return result["secure_url"]
+
+def upload_audio_to_cloudinary(file_path, public_id):
+    result = cloudinary.uploader.upload(
+    file_path,
+    public_id=public_id,
+    folder="interactive_audio",
+    resource_type="video", 
+    overwrite=True
+    )
+
+    return {
+        "secure_url": result["secure_url"], 
+        "public_id": result["public_id"] 
+    } 
+
+def get_audio_url(public_id: str) -> str:
+    return cloudinary.CloudinaryImage(public_id).build_url(
+        resource_type="video"
+    )

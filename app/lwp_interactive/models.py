@@ -84,7 +84,15 @@ class ScreenData(Base):
     answer = Column(Text, nullable=True)
     explanation = Column(Text, nullable=True)
     image_url = Column(Text, nullable=True)
-    builder_id = Column(UUID(as_uuid=True), ForeignKey("activity.id", ondelete="CASCADE"), nullable=False)
+
+    audio_url = Column(Text, nullable=True)   
+    speak_line = Column(Text, nullable=True)
+
+    builder_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("activity.id", ondelete="CASCADE"),
+        nullable=False
+    )
 
     activity = relationship("Activity", back_populates="screen_data")
 
